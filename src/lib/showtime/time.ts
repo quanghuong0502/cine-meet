@@ -1,3 +1,5 @@
+export const SHOWTIME_DAYS_AHEAD = 30;
+
 const VIETNAM_OFFSET_MS = 7 * 60 * 60 * 1000;
 
 /** The instant of a Vietnam wall-clock date ("YYYY-MM-DD") and time ("HH:mm"); null when either is not real. */

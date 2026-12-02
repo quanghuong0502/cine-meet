@@ -14,10 +14,10 @@ import { ScopedIntlProvider } from "@/components/scoped-intl-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { requireUser } from "@/lib/auth/guards";
-import { vietnamToday } from "@/lib/movie/status";
+import { addDays, vietnamToday } from "@/lib/movie/status";
 import { FILTER_KEYS, type FilterValues } from "@/lib/showtime/filters";
 import { slotName, slotRange } from "@/lib/showtime/slots.helpers";
-import { datesBetween } from "@/lib/showtime/time";
+import { datesBetween, SHOWTIME_DAYS_AHEAD } from "@/lib/showtime/time";
 import { cn } from "@/lib/utils";
 import { isCalendarDate } from "@/lib/validation/fields";
 import { getBrandOptions } from "@/services/master-data/brand-options";
@@ -37,15 +37,13 @@ export async function generateMetadata(): Promise<Metadata> {
   return { title: t("title") };
 }
 
-const DAYS_AHEAD = 14;
-
 type SearchParams = Record<string, string | string[] | undefined>;
 const first = (value: string | string[] | undefined) => (Array.isArray(value) ? value[0] : value);
 
 export default async function ShowtimesPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   await requireUser();
   const today = vietnamToday();
-  const days = datesBetween(today, new Date(Date.parse(`${today}T00:00:00Z`) + DAYS_AHEAD * 86_400_000).toISOString().slice(0, 10));
+  const days = datesBetween(today, addDays(today, SHOWTIME_DAYS_AHEAD));
   const [t, locale, params, movies, ratings, activeDays] = await Promise.all([
     getTranslations("showtimes"),
     getLocale(),
