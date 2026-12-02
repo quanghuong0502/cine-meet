@@ -22,11 +22,11 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        "flex flex-col items-center gap-item px-inset-lg py-inset-xl text-center",
+        "flex w-full flex-1 flex-col items-center justify-center gap-item px-inset-lg py-inset-xl text-center",
         className,
       )}
     >
-      <Mascot pose={mascot} size={PX.mascot} decorative priority />
+      <Mascot pose={mascot} size={PX.mascot} decorative />
       <h2 className="type-heading">{title}</h2>
       {description ? (
         <p className="max-w-hint type-secondary text-muted-foreground">{description}</p>

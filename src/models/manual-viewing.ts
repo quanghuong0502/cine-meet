@@ -8,7 +8,7 @@ import { defineModel } from "@/lib/define-model";
  */
 const manualViewingSchema = new Schema(
   {
-    userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     movieId: { type: Schema.Types.ObjectId, ref: "Movie" },
     auditoriumId: { type: Schema.Types.ObjectId, ref: "Auditorium" },
     layoutId: { type: Schema.Types.ObjectId, ref: "AuditoriumLayout" },
@@ -21,6 +21,7 @@ const manualViewingSchema = new Schema(
 );
 
 manualViewingSchema.index({ userId: 1, date: -1 });
+manualViewingSchema.index({ userId: 1, auditoriumId: 1 });
 
 export type ManualViewingDoc = InferSchemaType<typeof manualViewingSchema>;
 

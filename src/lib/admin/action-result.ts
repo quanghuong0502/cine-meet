@@ -1,4 +1,4 @@
-import { z } from "zod";
+import type { z } from "zod";
 
 /**
  * Result shapes shared by admin server actions and their forms. Errors are CODES, never sentences:
@@ -17,6 +17,7 @@ export type SaveError =
   | "invalid_config"
   | "branch_not_found"
   | "seat_type_not_found"
+  | "network"
   | "unknown";
 
 export type SaveState =

@@ -36,28 +36,44 @@ export async function cancelScheduled(appointmentId: string, types?: ScheduledNo
 }
 
 /**
- * One person no longer needs the "about to expire" warning (they answered, declined or left): takes back only their held push.
- * Does nothing when no push is held for them (every non-OneSignal setup), so it is cheap to call on every answer.
+ * One person no longer needs a pending scheduled push (they answered/declined for deadline_warning, or withdrew for reminder):
+ * takes back only their held push. Cheap when no push is held (non-OneSignal setups).
  */
-export async function dropDeadlineWarningFor(appointmentId: string, userId: string): Promise<void> {
+async function dropScheduledPushFor(appointmentId: string, userId: string, type: ScheduledNotificationType): Promise<void> {
   await connectToDatabase();
-  const rows = await ScheduledNotification.find({ appointmentId, type: "deadline_warning", status: "pending", "pushIds.userId": userId }, "pushIds").lean();
+  const rows = await ScheduledNotification.find({ appointmentId, type, status: "pending", "pushIds.userId": userId }, "pushIds").lean();
   if (rows.length === 0) return;
   const { cancelRemote } = await import("@/notifications/remote-schedule");
-  for (const row of rows) {
-    await cancelRemote(row.pushIds.filter((p) => p.userId.toString() === userId).map((p) => p.id));
-    await ScheduledNotification.updateOne({ _id: row._id }, { $pull: { pushIds: { userId } } });
-  }
+  const pushIds = rows.flatMap((row) => row.pushIds.filter((p) => p.userId.toString() === userId).map((p) => p.id));
+  await Promise.all([
+    cancelRemote(pushIds),
+    ScheduledNotification.updateMany({ _id: { $in: rows.map((r) => r._id) } }, { $pull: { pushIds: { userId } } }),
+  ]);
+}
+
+/** One person no longer needs the "about to expire" warning (they answered, declined or left). */
+export function dropDeadlineWarningFor(appointmentId: string, userId: string): Promise<void> {
+  return dropScheduledPushFor(appointmentId, userId, "deadline_warning");
+}
+
+/** One person withdrew from a confirmed appointment: cancel any pending OneSignal showtime reminders held for them. */
+export function dropReminderFor(appointmentId: string, userId: string): Promise<void> {
+  return dropScheduledPushFor(appointmentId, userId, "reminder");
 }
 
 /**
  * The reminders (#8) for one appointment's showtime: replaces whatever was scheduled before with one row per configured lead time
  * that is still ahead of `now`. Called when the plan is confirmed, and again whenever the admin changes the lead times.
  */
-export async function scheduleReminders(appointmentId: string, startAt: Date, now = new Date()): Promise<void> {
+export async function scheduleReminders(
+  appointmentId: string,
+  startAt: Date,
+  now = new Date(),
+  leadMinutes?: number[],
+): Promise<void> {
   await connectToDatabase();
   await cancelScheduled(appointmentId, ["reminder"]);
-  const { reminderMinutesBefore } = await getSystemSettings();
+  const reminderMinutesBefore = leadMinutes ?? (await getSystemSettings()).reminderMinutesBefore;
   const rows = reminderSendTimes(startAt, reminderMinutesBefore, now);
   if (rows.length === 0) return;
   const created = await ScheduledNotification.insertMany(rows.map((r) => ({ appointmentId, type: "reminder" as const, minutesBefore: r.minutesBefore, sendAt: r.sendAt })));
@@ -83,14 +99,17 @@ export async function scheduleExpenseReminder(appointmentId: string, endAt: Date
 }
 
 /** Admin changed `reminderMinutesBefore`: every confirmed, not-yet-started appointment gets its reminders recomputed from scratch. */
-export async function recomputeAllReminders(now = new Date()): Promise<number> {
+export async function recomputeAllReminders(now = new Date(), leadMinutes?: number[]): Promise<number> {
   await connectToDatabase();
-  const docs = await Appointment.find({ status: "CONFIRMED", showtimeId: { $exists: true } }, "chosenOptionId timeOptions").lean();
+  const [docs, resolvedLead] = await Promise.all([
+    Appointment.find({ status: "CONFIRMED", showtimeId: { $exists: true } }, "chosenOptionId timeOptions._id timeOptions.startAt").lean(),
+    leadMinutes ? Promise.resolve(leadMinutes) : getSystemSettings().then((s) => s.reminderMinutesBefore),
+  ]);
   let count = 0;
   for (const doc of docs) {
     const option = doc.timeOptions.find((o) => o._id.toString() === doc.chosenOptionId?.toString());
     if (!option || option.startAt.getTime() <= now.getTime()) continue;
-    await scheduleReminders(doc._id.toString(), option.startAt, now);
+    await scheduleReminders(doc._id.toString(), option.startAt, now, resolvedLead);
     count++;
   }
   return count;

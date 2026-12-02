@@ -26,7 +26,7 @@ import { enqueueNotifications } from "@/notifications/outbox";
 import type { NotificationPayload, NotificationType } from "@/notifications/types";
 import { deadlineWarningSendAt } from "@/lib/appointment/reminders";
 import { pushProvider } from "@/notifications/provider";
-import { cancelScheduled, dropDeadlineWarningFor, scheduleDeadlineWarning } from "@/services/scheduled-notification.service";
+import { cancelScheduled, dropDeadlineWarningFor, dropReminderFor, scheduleDeadlineWarning } from "@/services/scheduled-notification.service";
 
 export type Doc = HydratedDocument<AppointmentDoc>;
 
@@ -143,15 +143,29 @@ function setOptionVote(option: Doc["timeOptions"][number], userId: string, vote:
 }
 export const participantOf = (doc: Doc, userId: string) => doc.participants.find((p) => sameId(p.userId, userId));
 
-/** Turns a time option from the form into a real start time, checking it against the movie and the clock. */
-async function resolveOption(movieId: string, input: OptionInput, now = new Date()): Promise<{ startAt: Date; showtimeId?: string } | null> {
-  if (input.showtimeId) {
-    const showtime = await Showtime.findOne({ _id: input.showtimeId, movieId }, "startAt").lean();
-    if (!showtime || showtime.startAt.getTime() <= now.getTime()) return null;
-    return { startAt: showtime.startAt, showtimeId: input.showtimeId };
+/** Turns time options from the form into real start times in ONE batched Showtime query (zero N+1). */
+async function resolveOptions(
+  movieId: string,
+  inputs: OptionInput[],
+  now = new Date(),
+): Promise<{ startAt: Date; showtimeId?: string }[] | null> {
+  const showtimeIds = [...new Set(inputs.flatMap((i) => (i.showtimeId ? [i.showtimeId] : [])))];
+  const showtimes = showtimeIds.length
+    ? await Showtime.find({ _id: { $in: showtimeIds }, movieId }, "startAt").lean()
+    : [];
+  const startById = new Map(showtimes.map((s) => [s._id.toString(), s.startAt]));
+  const out: { startAt: Date; showtimeId?: string }[] = [];
+  for (const input of inputs) {
+    if (input.showtimeId) {
+      const startAt = startById.get(input.showtimeId);
+      if (!startAt || startAt.getTime() <= now.getTime()) return null;
+      out.push({ startAt, showtimeId: input.showtimeId });
+    } else {
+      if (!input.startAt || Number.isNaN(input.startAt.getTime()) || input.startAt.getTime() <= now.getTime()) return null;
+      out.push({ startAt: input.startAt });
+    }
   }
-  if (!input.startAt || Number.isNaN(input.startAt.getTime()) || input.startAt.getTime() <= now.getTime()) return null;
-  return { startAt: input.startAt };
+  return out;
 }
 
 export type CreateResult = { ok: true; id: string; status: AppointmentStatus } | Failure;
@@ -159,24 +173,28 @@ export type CreateResult = { ok: true; id: string; status: AppointmentStatus } |
 /** A new appointment: the creator picks the movie, one or more times, and friends to invite. Sent right away unless it is a draft. */
 export async function createAppointment(creatorId: string, input: CreateAppointmentInput, now = new Date()): Promise<CreateResult> {
   await connectToDatabase();
-  if (!(await Movie.exists({ _id: input.movieId }))) return { ok: false, error: "movie_not_found" };
-
   const inviteeIds = [...new Set(input.inviteeIds)];
+  const [movieExists, validFriends, resolved, settings] = await Promise.all([
+    Movie.exists({ _id: input.movieId }),
+    filterFriendIds(creatorId, inviteeIds),
+    resolveOptions(input.movieId, input.options, now),
+    input.responseDeadline ? getSystemSettings() : Promise.resolve(null),
+  ]);
+  if (!movieExists) return { ok: false, error: "movie_not_found" };
   // Only current, active friends can be invited: that is also what keeps locked accounts out.
-  if ((await filterFriendIds(creatorId, inviteeIds)).length !== inviteeIds.length) return { ok: false, error: "not_friends" };
+  if (validFriends.length !== inviteeIds.length) return { ok: false, error: "not_friends" };
   if (input.responseDeadline && input.responseDeadline.getTime() <= now.getTime()) return { ok: false, error: "invalid_deadline" };
+  if (!resolved) return { ok: false, error: "invalid_option" };
 
   const options: { startAt: Date; showtimeId?: string }[] = [];
-  for (const raw of input.options) {
-    const option = await resolveOption(input.movieId, raw, now);
-    if (!option) return { ok: false, error: "invalid_option" };
+  for (const option of resolved) {
     const clash = options.some((o) => o.startAt.getTime() === option.startAt.getTime() && o.showtimeId === option.showtimeId);
     if (clash) return { ok: false, error: "duplicate" };
     options.push(option);
   }
   // The poll has to end at least the admin's number of minutes before the first time on it (after that nobody could plan to go anyway).
-  if (input.responseDeadline) {
-    const lead = (await getSystemSettings()).responseDeadlineMinutes * 60_000;
+  if (input.responseDeadline && settings) {
+    const lead = settings.responseDeadlineMinutes * 60_000;
     if (input.responseDeadline.getTime() > Math.min(...options.map((o) => o.startAt.getTime())) - lead) return { ok: false, error: "deadline_too_late" };
   }
 
@@ -342,10 +360,16 @@ export async function proposeOption(
     if (!isOpenForReplies(doc.status)) return { ok: false as const, error: "bad_state" as const };
     if (deadlinePassed(doc, now)) return { ok: false as const, error: "deadline_passed" as const };
     if (doc.timeOptions.length >= MAX_TIME_OPTIONS) return { ok: false as const, error: "limit" as const };
-    const option = await resolveOption(doc.movieId.toString(), input, now);
+    const [resolved, settings] = await Promise.all([
+      resolveOptions(doc.movieId.toString(), [input], now),
+      doc.responseDeadline ? getSystemSettings() : Promise.resolve(null),
+    ]);
+    const option = resolved?.[0] ?? null;
     if (!option) return { ok: false as const, error: "invalid_option" as const };
     // A time that comes too soon after the answer-by time (less than the admin's lead) would be over before people could vote on it.
-    if (doc.responseDeadline && option.startAt.getTime() < doc.responseDeadline.getTime() + (await getSystemSettings()).responseDeadlineMinutes * 60_000) return { ok: false as const, error: "option_before_deadline" as const };
+    if (doc.responseDeadline && settings && option.startAt.getTime() < doc.responseDeadline.getTime() + settings.responseDeadlineMinutes * 60_000) {
+      return { ok: false as const, error: "option_before_deadline" as const };
+    }
     if (doc.timeOptions.some((o) => o.startAt.getTime() === option.startAt.getTime() && o.showtimeId?.toString() === option.showtimeId)) {
       return { ok: false as const, error: "duplicate" as const };
     }
@@ -383,11 +407,18 @@ export async function submitResponse(
     if (input.votes.some((v) => !doc.timeOptions.some((o) => sameId(o._id, v.optionId)))) return { ok: false as const, error: "invalid_option" as const };
     if (doc.timeOptions.length + input.proposals.length > MAX_TIME_OPTIONS) return { ok: false as const, error: "limit" as const };
 
+    const [resolved, settings] = input.proposals.length
+      ? await Promise.all([
+          resolveOptions(doc.movieId.toString(), input.proposals, now),
+          doc.responseDeadline ? getSystemSettings() : Promise.resolve(null),
+        ])
+      : [[], null];
+    if (!resolved) return { ok: false as const, error: "invalid_option" as const };
     const added: { startAt: Date; showtimeId?: string }[] = [];
-    for (const proposal of input.proposals) {
-      const option = await resolveOption(doc.movieId.toString(), proposal, now);
-      if (!option) return { ok: false as const, error: "invalid_option" as const };
-      if (doc.responseDeadline && option.startAt.getTime() < doc.responseDeadline.getTime() + (await getSystemSettings()).responseDeadlineMinutes * 60_000) return { ok: false as const, error: "option_before_deadline" as const };
+    for (const option of resolved) {
+      if (doc.responseDeadline && settings && option.startAt.getTime() < doc.responseDeadline.getTime() + settings.responseDeadlineMinutes * 60_000) {
+        return { ok: false as const, error: "option_before_deadline" as const };
+      }
       const same = (o: { startAt: Date; showtimeId?: { toString(): string } | string | null }) => o.startAt.getTime() === option.startAt.getTime() && (o.showtimeId?.toString() ?? undefined) === option.showtimeId;
       if (doc.timeOptions.some(same) || added.some(same)) return { ok: false as const, error: "duplicate" as const };
       added.push(option);
@@ -475,6 +506,7 @@ export async function withdraw(userId: string, id: string, now = new Date()): Pr
   });
   if (result.ok) {
     await releaseUnusedClaims(id, result.keep);
+    await dropReminderFor(id, userId);
     await notifyPeople(id, userId, "participant_withdrew", [result.creatorId]);
     return { ok: true, creatorId: result.creatorId };
   }
@@ -520,7 +552,23 @@ export interface OptionView {
 export interface ParticipantView extends PersonView {
   status: ParticipantStatus;
   overdue: boolean;
+  /** Invited person who voted "no" on every time option: they have replied, so they are not waiting or overdue. */
+  allNo?: boolean;
   declineReason?: string;
+}
+
+export interface VenueView {
+  branchId: string;
+  auditoriumId: string;
+  brandName?: string;
+  branchName: string;
+  roomName: string;
+  address?: string;
+  mapsUrl?: string;
+  floor?: string;
+  parkingFee?: number;
+  parkingLocation?: string;
+  parkingEntrance?: string;
 }
 
 export interface AppointmentView {
@@ -531,7 +579,7 @@ export interface AppointmentView {
   isCreator: boolean;
   myStatus: ParticipantStatus | null;
   creator: PersonView;
-  movie: { id: string; title: string; posterUrl?: string };
+  movie: { id: string; title: string; posterUrl?: string; trailerVideoId?: string };
   responseDeadline: string | null;
   /** The answer-by time has passed: people can no longer reply (the creator can still lock). */
   deadlinePassed: boolean;
@@ -556,6 +604,8 @@ export interface AppointmentView {
   /** The room the showtime is in, for rating a seat after the viewing (design 3.2, 3.4). Missing before a showtime is chosen. */
   auditoriumId?: string;
   layoutId?: string;
+  /** Practical cinema & parking details for the chosen showtime (directions, parking, deep-link to room seat map). */
+  venue?: VenueView;
 }
 
 async function loadPeople(ids: string[]): Promise<Map<string, PersonView>> {
@@ -563,15 +613,55 @@ async function loadPeople(ids: string[]): Promise<Map<string, PersonView>> {
   return new Map(users.map((u) => [u._id.toString(), { id: u._id.toString(), name: u.name, avatar: u.avatar ?? undefined }]));
 }
 
-/** "Branch · Room" for each showtime id. */
-async function loadPlaces(showtimeIds: string[]): Promise<Map<string, string>> {
-  if (showtimeIds.length === 0) return new Map();
-  const showtimes = await Showtime.find({ _id: { $in: showtimeIds } }, "auditoriumId").lean();
-  const rooms = await Auditorium.find({ _id: { $in: showtimes.map((s) => s.auditoriumId) } }, "name branchId").lean();
-  const branches = await Branch.find({ _id: { $in: rooms.map((r) => r.branchId) } }, "name").lean();
-  const branchName = new Map(branches.map((b) => [b._id.toString(), b.name]));
-  const roomText = new Map(rooms.map((r) => [r._id.toString(), [branchName.get(r.branchId.toString()), r.name].filter(Boolean).join(" · ")]));
-  return new Map(showtimes.map((s) => [s._id.toString(), roomText.get(s.auditoriumId.toString()) ?? ""]));
+/** "Branch · Room" for each showtime id, plus each showtime's `auditoriumId`/`layoutId` and branch venue details. */
+async function loadShowtimesWithPlaces(showtimeIds: string[]) {
+  const uniqueIds = [...new Set(showtimeIds)];
+  if (uniqueIds.length === 0) {
+    return {
+      places: new Map<string, string>(),
+      byId: new Map<string, { auditoriumId: { toString(): string }; layoutId: { toString(): string } }>(),
+      venues: new Map<string, VenueView>(),
+    };
+  }
+  const showtimes = await Showtime.find({ _id: { $in: uniqueIds } }, "auditoriumId layoutId").lean();
+  const roomIds = [...new Set(showtimes.map((s) => s.auditoriumId.toString()))];
+  const rooms = roomIds.length ? await Auditorium.find({ _id: { $in: roomIds } }, "name branchId").lean() : [];
+  const branchIds = [...new Set(rooms.map((r) => r.branchId.toString()))];
+  const [branches, brandOptions] = await Promise.all([
+    branchIds.length
+      ? Branch.find({ _id: { $in: branchIds } }, "name brandId address mapsUrl floor parkingFee parkingLocation parkingEntrance").lean()
+      : Promise.resolve([]),
+    branchIds.length ? import("@/services/master-data/brand-options").then((m) => m.getBrandOptions()) : Promise.resolve([]),
+  ]);
+  const brandName = new Map(brandOptions.map((b) => [b.id, b.name]));
+  const branchById = new Map(branches.map((b) => [b._id.toString(), b]));
+  const roomById = new Map(rooms.map((r) => [r._id.toString(), r]));
+  const roomText = new Map(rooms.map((r) => [r._id.toString(), [branchById.get(r.branchId.toString())?.name, r.name].filter(Boolean).join(" · ")]));
+  const venues = new Map<string, VenueView>();
+  for (const s of showtimes) {
+    const room = roomById.get(s.auditoriumId.toString());
+    const branch = room ? branchById.get(room.branchId.toString()) : undefined;
+    if (room && branch) {
+      venues.set(s._id.toString(), {
+        branchId: branch._id.toString(),
+        auditoriumId: room._id.toString(),
+        brandName: brandName.get(branch.brandId.toString()),
+        branchName: branch.name,
+        roomName: room.name,
+        address: branch.address ?? undefined,
+        mapsUrl: branch.mapsUrl ?? undefined,
+        floor: branch.floor ?? undefined,
+        parkingFee: branch.parkingFee ?? undefined,
+        parkingLocation: branch.parkingLocation ?? undefined,
+        parkingEntrance: branch.parkingEntrance ?? undefined,
+      });
+    }
+  }
+  return {
+    places: new Map(showtimes.map((s) => [s._id.toString(), roomText.get(s.auditoriumId.toString()) ?? ""])),
+    byId: new Map(showtimes.map((s) => [s._id.toString(), { auditoriumId: s.auditoriumId, layoutId: s.layoutId }])),
+    venues,
+  };
 }
 
 /** One appointment as the signed-in person may see it, or null when it does not exist or they are not part of it. */
@@ -585,11 +675,18 @@ export async function getAppointment(userId: string, id: string, now = new Date(
   // A draft has not been sent: only its creator knows about it.
   if (!isCreator && (!me || doc.status === "DRAFT")) return null;
 
-  const people = await loadPeople([doc.creatorId.toString(), ...doc.participants.map((p) => p.userId.toString()), ...doc.timeOptions.map((o) => o.proposedBy.toString())]);
-  const movie = await Movie.findById(doc.movieId, "title posterUrl").lean();
-  const places = await loadPlaces(doc.timeOptions.flatMap((o) => (o.showtimeId ? [o.showtimeId.toString()] : [])));
   const finalShowtimeId = (doc.showtimeId ?? doc.timeOptions.find((o) => o._id.toString() === doc.chosenOptionId?.toString())?.showtimeId)?.toString();
-  const finalShowtime = finalShowtimeId ? await Showtime.findById(finalShowtimeId, "auditoriumId layoutId").lean() : null;
+  const allShowtimeIds = [
+    ...doc.timeOptions.flatMap((o) => (o.showtimeId ? [o.showtimeId.toString()] : [])),
+    ...(finalShowtimeId ? [finalShowtimeId] : []),
+  ];
+  const [people, movie, showtimeData] = await Promise.all([
+    loadPeople([doc.creatorId.toString(), ...doc.participants.map((p) => p.userId.toString()), ...doc.timeOptions.map((o) => o.proposedBy.toString())]),
+    Movie.findById(doc.movieId, "title posterUrl trailer").lean(),
+    loadShowtimesWithPlaces(allShowtimeIds),
+  ]);
+  const places = showtimeData.places;
+  const finalShowtime = finalShowtimeId ? showtimeData.byId.get(finalShowtimeId) ?? null : null;
   const unknown = (pid: string): PersonView => ({ id: pid, name: "?" });
   const person = (pid: string) => people.get(pid) ?? unknown(pid);
 
@@ -600,7 +697,12 @@ export async function getAppointment(userId: string, id: string, now = new Date(
     isCreator,
     myStatus: me?.status ?? null,
     creator: person(doc.creatorId.toString()),
-    movie: { id: doc.movieId.toString(), title: movie?.title ?? "", posterUrl: movie?.posterUrl ?? undefined },
+    movie: {
+      id: doc.movieId.toString(),
+      title: movie?.title ?? "",
+      posterUrl: movie?.posterUrl ?? undefined,
+      trailerVideoId: movie?.trailer?.provider === "youtube" ? movie.trailer.videoId : undefined,
+    },
     responseDeadline: doc.responseDeadline?.toISOString() ?? null,
     deadlinePassed: deadlinePassed(doc, now),
     options: doc.timeOptions.map((o) => ({
@@ -615,12 +717,20 @@ export async function getAppointment(userId: string, id: string, now = new Date(
       myVote: o.votes.find((v) => v.userId.toString() === userId)?.vote,
     })),
     chosenOptionId: doc.chosenOptionId?.toString(),
-    participants: doc.participants.map((p) => ({
-      ...person(p.userId.toString()),
-      status: p.status,
-      overdue: isOverdue(doc.responseDeadline, p.status, now),
-      declineReason: p.declineReason ?? undefined,
-    })),
+    participants: doc.participants.map((p) => {
+      const pid = p.userId.toString();
+      const votedAll =
+        doc.timeOptions.length > 0 &&
+        doc.timeOptions.every((o) => o.votes.some((v) => v.userId.toString() === pid));
+      const allNo = p.status === "invited" && votedAll;
+      return {
+        ...person(pid),
+        status: p.status,
+        overdue: !allNo && isOverdue(doc.responseDeadline, p.status, now),
+        ...(allNo ? { allNo: true } : {}),
+        declineReason: p.declineReason ?? undefined,
+      };
+    }),
     cancelReason: doc.cancelReason ?? undefined,
     allPaidByCreator: doc.allPaidByCreator ?? false,
     showtimeId: (doc.showtimeId ?? doc.timeOptions.find((o) => o._id.toString() === doc.chosenOptionId?.toString())?.showtimeId)?.toString(),
@@ -637,6 +747,7 @@ export async function getAppointment(userId: string, id: string, now = new Date(
     actualCost: doc.actualCost ? { ticket: doc.actualCost.ticket ?? 0, fnb: doc.actualCost.fnb ?? 0, other: doc.actualCost.other ?? 0, total: doc.actualCost.total ?? 0 } : undefined,
     auditoriumId: finalShowtime?.auditoriumId.toString(),
     layoutId: finalShowtime?.layoutId.toString(),
+    venue: finalShowtimeId ? showtimeData.venues.get(finalShowtimeId) : undefined,
   };
 }
 
@@ -662,35 +773,46 @@ export interface AppointmentSummary {
 /** The signed-in person's appointments, split into current and finished (watched or cancelled). */
 export async function listAppointments(userId: string, now = new Date()): Promise<{ active: AppointmentSummary[]; past: AppointmentSummary[] }> {
   await connectToDatabase();
-  const docs = await Appointment.find({
-    $or: [{ creatorId: userId }, { "participants.userId": userId, status: { $ne: "DRAFT" } }],
-  })
+  const docs = await Appointment.find(
+    { $or: [{ creatorId: userId }, { "participants.userId": userId, status: { $ne: "DRAFT" } }] },
+    "status creatorId movieId responseDeadline chosenOptionId createdAt timeOptions._id timeOptions.startAt timeOptions.votes.userId participants.userId participants.status",
+  )
     .sort({ updatedAt: -1 })
     .limit(200)
     .lean();
-  const movies = await Movie.find({ _id: { $in: [...new Set(docs.map((d) => d.movieId.toString()))] } }, "title posterUrl").lean();
+  if (docs.length === 0) return { active: [], past: [] };
+  const movieIds = [...new Set(docs.map((d) => d.movieId.toString()))];
+  const creatorIds = [...new Set(docs.map((d) => d.creatorId.toString()))];
+  const [movies, creators] = await Promise.all([
+    Movie.find({ _id: { $in: movieIds } }, "title posterUrl").lean(),
+    User.find({ _id: { $in: creatorIds } }, "name").lean(),
+  ]);
   const movieById = new Map(movies.map((m) => [m._id.toString(), m]));
-  const people = await loadPeople(docs.map((d) => d.creatorId.toString()));
+  const creatorName = new Map(creators.map((u) => [u._id.toString(), u.name]));
 
   const summaries = docs.map((doc): AppointmentSummary => {
     const me = doc.participants.find((p) => p.userId.toString() === userId);
     const chosen = doc.timeOptions.find((o) => o._id.toString() === doc.chosenOptionId?.toString());
     const times = doc.timeOptions.map((o) => o.startAt.getTime());
     const movie = movieById.get(doc.movieId.toString());
+    const hasVotedAll = (pid: string) =>
+      doc.timeOptions.length > 0 && doc.timeOptions.every((o) => (o.votes ?? []).some((v) => v.userId.toString() === pid));
     return {
       id: doc._id.toString(),
       status: doc.status,
       isCreator: doc.creatorId.toString() === userId,
-      // Waiting for this person's answer, and the answer-by time has not passed.
-      needsReply: doc.status === "INVITING" && me?.status === "invited" && !deadlinePassed(doc, now),
+      // Waiting for this person's answer (excluding people who already voted "no" on every option), before the deadline.
+      needsReply: doc.status === "INVITING" && me?.status === "invited" && !hasVotedAll(userId) && !deadlinePassed(doc, now),
       createdAt: ((doc as unknown as { createdAt?: Date }).createdAt ?? new Date(0)).toISOString(),
-      creatorName: people.get(doc.creatorId.toString())?.name ?? "",
+      creatorName: creatorName.get(doc.creatorId.toString()) ?? "",
       movie: { title: movie?.title ?? "", posterUrl: movie?.posterUrl ?? undefined },
       startAt: (chosen?.startAt ?? new Date(Math.min(...times))).toISOString(),
       optionCount: doc.timeOptions.length,
       attendeeCount: doc.participants.filter((p) => p.status === "accepted").length + 1,
       participantCount: doc.participants.length,
-      answeredCount: doc.participants.filter((p) => p.status === "accepted" || p.status === "declined").length,
+      answeredCount: doc.participants.filter(
+        (p) => p.status === "accepted" || p.status === "declined" || (p.status === "invited" && hasVotedAll(p.userId.toString())),
+      ).length,
     };
   });
   const byTime = (a: AppointmentSummary, b: AppointmentSummary) => a.startAt.localeCompare(b.startAt);

@@ -1,11 +1,11 @@
 "use client";
 
-import { Trash2 } from "lucide-react";
+import { TrashBinMinimalisticIcon } from "@solar-icons/react/line-duotone";
 import { useTranslations } from "next-intl";
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { toast } from "sonner";
-import { ConfirmDialog } from "@/components/confirm-dialog";
+import { LazyConfirmDialog } from "@/components/lazy-dialogs";
 import { Button } from "@/components/ui/button";
 import type { RemoveResult } from "@/lib/admin/action-result";
 
@@ -30,8 +30,12 @@ export function DeleteRecordButton({ id, name, backHref, removeAction }: DeleteR
 
   function confirm() {
     startDeleting(async () => {
-      const result = await removeAction(id);
+      const result = await removeAction(id).catch(() => null);
       setOpen(false);
+      if (!result) {
+        toast.error(t("errors.network"));
+        return;
+      }
       if (result.ok) {
         toast.success(t("deleted"));
         // The delete action ran revalidatePath, so the list opens fresh (no router.refresh()).
@@ -46,16 +50,18 @@ export function DeleteRecordButton({ id, name, backHref, removeAction }: DeleteR
     <>
       <Button
         type="button"
-        variant="destructive"
+        variant="outline"
         size="cta"
         onClick={() => setOpen(true)}
         aria-label={`${t("delete")}: ${name}`}
-        className="pointer-events-auto min-w-0 flex-1"
+        className="pointer-events-auto w-auto shrink-0 border-destructive/40 bg-background px-inset text-destructive hover:bg-destructive/10 hover:text-destructive"
       >
-        <Trash2 aria-hidden />
+        <TrashBinMinimalisticIcon aria-hidden />
         {t("delete")}
       </Button>
-      <ConfirmDialog open={open} onOpenChange={setOpen} title={t("deleteTitle", { name })} description={t("deleteDescription")} tone="destructive" icon={<Trash2 aria-hidden />} confirmLabel={t("delete")} pending={isDeleting} onConfirm={confirm} />
+      {open ? (
+        <LazyConfirmDialog open={open} onOpenChange={setOpen} title={t("deleteTitle", { name })} description={t("deleteDescription")} tone="destructive" icon={<TrashBinMinimalisticIcon aria-hidden />} confirmLabel={t("delete")} pending={isDeleting} onConfirm={confirm} />
+      ) : null}
     </>
   );
 }

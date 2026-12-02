@@ -1,5 +1,6 @@
 "use server";
 
+import { revalidatePath } from "next/cache";
 import { isValidObjectId } from "mongoose";
 import { requireAdmin, requireUser } from "@/lib/auth/guards";
 import { connectToDatabase } from "@/lib/db";
@@ -19,37 +20,68 @@ import {
   sendTestPush,
   setPushPreference,
   subscriptionSchema,
+  type DeviceView,
   type TestResult,
 } from "@/services/push.service";
 
 // The person is always the signed-in user; a device or setting of someone else can never be touched.
 
-export async function savePushSubscriptionAction(input: unknown): Promise<{ ok: boolean }> {
+export async function savePushSubscriptionAction(input: unknown): Promise<{ ok: true; device: DeviceView } | { ok: false }> {
   const user = await requireUser();
   const parsed = subscriptionSchema.safeParse(input);
   if (!parsed.success || pushProvider() !== "webpush" || !pushReady()) return { ok: false };
-  await saveSubscription(user.userId, parsed.data);
-  return { ok: true };
+  const device = await saveSubscription(user.userId, parsed.data);
+  revalidatePath("/settings");
+  return { ok: true, device };
 }
 
 /** With OneSignal: remembers the browser's OneSignal subscription id as a device of the signed-in person. */
-export async function saveOneSignalDeviceAction(input: unknown): Promise<{ ok: boolean }> {
+export async function saveOneSignalDeviceAction(input: unknown): Promise<{ ok: true; device: DeviceView } | { ok: false }> {
   const user = await requireUser();
   const parsed = oneSignalDeviceSchema.safeParse(input);
   if (!parsed.success || pushProvider() !== "onesignal" || !pushReady()) return { ok: false };
-  await saveOneSignalDevice(user.userId, parsed.data);
-  return { ok: true };
+  const device = await saveOneSignalDevice(user.userId, parsed.data);
+  revalidatePath("/settings");
+  return { ok: true, device };
 }
 
 export async function removePushDeviceAction(deviceId: string): Promise<{ ok: boolean }> {
   const user = await requireUser();
-  return { ok: await removeDevice(user.userId, typeof deviceId === "string" ? deviceId : "") };
+  const ok = await removeDevice(user.userId, typeof deviceId === "string" ? deviceId : "");
+  if (ok) revalidatePath("/settings");
+  return { ok };
 }
 
 export async function setPushPreferenceAction(type: string, enabled: boolean): Promise<{ ok: boolean }> {
   const user = await requireUser();
   if (!(NOTIFICATION_TYPES as readonly string[]).includes(type)) return { ok: false };
-  return { ok: await setPushPreference(user.userId, type as NotificationType, enabled === true) };
+  const ok = await setPushPreference(user.userId, type as NotificationType, enabled === true);
+  if (ok) revalidatePath("/settings");
+  return { ok };
+}
+
+const SELF_TEST_COOLDOWN_MS = 30_000;
+const selfTestCooldown = new Map<string, number>();
+
+/** User self-test: sends a test push to the signed-in user's own registered devices (rate-limited to once per 30s). */
+export async function sendSelfTestPushAction(): Promise<
+  { ok: true; result: TestResult } | { ok: false; error: "not_configured" | "cooldown" }
+> {
+  const user = await requireUser();
+  if (!pushReady()) return { ok: false, error: "not_configured" };
+  const now = Date.now();
+  const last = selfTestCooldown.get(user.userId) ?? 0;
+  if (now - last < SELF_TEST_COOLDOWN_MS) return { ok: false, error: "cooldown" };
+  selfTestCooldown.set(user.userId, now);
+  await connectToDatabase();
+  const target = await User.findById(user.userId, "locale").lean();
+  const payload = await buildTestPayload(target?.locale ?? "vi");
+  const options = { ttlSeconds: (await getSystemSettings()).pushTtlHours * 3600 };
+  const result =
+    pushProvider() === "onesignal"
+      ? await sendTestOneSignal(user.userId, payload, sendOneSignal, options)
+      : await sendTestPush(user.userId, payload, sendWebPush, options);
+  return { ok: true, result };
 }
 
 /** Admin only: sends a test push to the chosen person's devices, in that person's language. */
