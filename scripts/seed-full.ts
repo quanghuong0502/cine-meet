@@ -17,7 +17,7 @@ import { FnbItem } from "@/models/fnb-item";
 import { FriendGroup } from "@/models/friend-group";
 import { Friendship } from "@/models/friendship";
 import { ManualViewing } from "@/models/manual-viewing";
-import { Movie } from "@/models/movie";
+import { seedTheatricalMovies } from "./theatrical-movies-2026";
 import { MovieRating } from "@/models/movie-rating";
 import { Notification } from "@/models/notification";
 import { NotificationDelivery } from "@/models/notification-delivery";
@@ -43,9 +43,7 @@ async function seedFull() {
   }
   if (!(await User.exists({ role: "admin", status: "active" }))) run("scripts/seed.ts");
   run("scripts/seed-catalog.ts");
-  run("scripts/seed-movies.ts", "--sample-rooms");
-
-  const movie = await Movie.findOne({ title: "Hành Trình Cuối Cùng (mẫu)" }).orFail();
+  const movie = await seedTheatricalMovies();
   const rooms = await Auditorium.find({ name: /\(mẫu\)$/ }, "_id").lean();
   const filter = { movieId: movie._id, auditoriumId: { $in: rooms.map(room => room._id) } };
   const now = new Date();
