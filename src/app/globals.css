@@ -427,6 +427,27 @@ dialog::-webkit-scrollbar {
   display: none;
 }
 
+/* Keep the form scroller and its fixed Save bar in the same visible area when
+   iOS pans the viewport to a field. Only the main inside the shell scrolls. */
+@media (display-mode: standalone) and (pointer: coarse) {
+  [data-app-shell],
+  [data-auth-scroll] {
+    position: fixed;
+    inset-inline: 0;
+    top: var(--vv-top, 0px);
+    height: var(--vv-height, 100dvh);
+    min-height: 0;
+    contain: layout;
+  }
+  [data-app-shell] {
+    overflow: clip;
+  }
+  [data-auth-scroll] {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
 /* Outside any layer on purpose: it must beat the sheet's own `max-h-[92dvh]`.
    A bottom sheet with the keyboard up is never taller than the part of the screen the keyboard leaves free
    (see components/keyboard-watcher.tsx), so its title stays on screen and only the form body scrolls. */
@@ -435,7 +456,7 @@ html[data-keyboard="open"] [data-slot="drawer-content"] {
 }
 html[data-keyboard="open"] [data-slot="alert-dialog-content"] {
   max-height: calc(var(--vv-height, 100dvh) - 2rem);
-  top: calc(var(--vv-height, 100dvh) / 2);
+  top: calc(var(--vv-top, 0px) + var(--vv-height, 100dvh) / 2);
 }
 
 /* A sheet with the keyboard up: lock the page behind it so iOS has nothing to scroll to bring the field into view.

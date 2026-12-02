@@ -88,7 +88,9 @@ async function seed(): Promise<void> {
 
   const admin = await User.findOne({ role: "admin" }).lean();
   if (!admin) throw new Error("Chưa có tài khoản admin. Chạy `npm run seed` trước.");
-  const [genres, formats, ratings, rooms] = await Promise.all([Genre.find({}).lean(), Format.find({}).lean(), AgeRating.find({}).lean(), Auditorium.find({ currentLayoutId: { $exists: true } }).lean()]);
+  const sampleRoomsOnly = process.argv.includes("--sample-rooms");
+  const roomFilter = sampleRoomsOnly ? { name: /\(mẫu\)$/ } : {};
+  const [genres, formats, ratings, rooms] = await Promise.all([Genre.find({}).lean(), Format.find({}).lean(), AgeRating.find({}).lean(), Auditorium.find({ ...roomFilter, currentLayoutId: { $exists: true } }).lean()]);
   if (formats.length === 0 || rooms.length === 0) throw new Error("Chưa có định dạng hoặc phòng chiếu. Chạy `npm run seed:catalog` trước.");
 
   const movieIds: string[] = [];
@@ -121,7 +123,7 @@ async function seed(): Promise<void> {
 
   // The three movies already out get showtimes for a week, spread over the rooms.
   const today = vietnamToday();
-  const dates = datesBetween(today, shiftDays(6));
+  const dates = datesBetween(sampleRoomsOnly ? shiftDays(-1) : today, shiftDays(6));
   const times = [["10:00", "15:30"], ["12:45", "18:15"], ["20:30", "22:45"]];
   let created = 0;
   let skipped = 0;
@@ -133,7 +135,8 @@ async function seed(): Promise<void> {
     if (result.ok) {
       created += result.data.created;
       skipped += result.data.skipped;
-    } else console.warn(`Không tạo được suất cho phim ${index + 1}: ${result.error}`);
+    } else if (sampleRoomsOnly) throw new Error(result.error);
+    else console.warn(`Không tạo được suất cho phim ${index + 1}: ${result.error}`);
   }
   console.log(`Suất chiếu: tạo ${created}, bỏ qua ${skipped} (trùng giờ).`);
 }

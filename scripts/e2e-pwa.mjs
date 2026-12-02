@@ -49,6 +49,26 @@ function assert(cond, msg) {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
 }
 
+async function checkKeyboardDismissal(page, { width, height }) {
+  const identifier = page.locator("#identifier");
+  const password = page.locator("#password");
+  await identifier.fill("pwa-test");
+  for (const field of [identifier, password]) {
+    // Resizing both viewports models a mobile browser that resizes its layout for the keyboard.
+    await page.setViewportSize({ width, height: height - 240 });
+    await page.waitForFunction(() => document.documentElement.dataset.keyboard === "open");
+    await field.focus();
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(() => {
+      const root = document.documentElement;
+      return !root.dataset.keyboard && !root.style.getPropertyValue("--vv-height") && !root.style.getPropertyValue("--vv-top");
+    });
+    assert(await field.evaluate((input) => input === document.activeElement), "Dismissing the keyboard lost focus");
+  }
+  assert(await identifier.inputValue() === "pwa-test", "Keyboard toggles cleared the login field");
+  await password.blur();
+}
+
 try {
   await waitForServer(BASE_URL);
 
@@ -111,6 +131,7 @@ try {
         assert(metrics.smallInputs.length === 0, `${vp.name} ${path} inputs < 16px: ${JSON.stringify(metrics.smallInputs)}`);
         assert(metrics.overscroll.includes("none"), `${vp.name} ${path} html overscroll-behavior=${metrics.overscroll}`);
         assert(metrics.hasPreconnect, `${vp.name} ${path} missing preconnect to res.cloudinary.com`);
+        if (path === "/login") await checkKeyboardDismissal(page, vp);
       }
 
       // Check Service Worker registration on iPhone 14 Pro viewport
