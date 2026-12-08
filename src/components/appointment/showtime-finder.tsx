@@ -31,13 +31,49 @@ interface Props {
   onUnpick: (showtimeId: string) => void;
   /** Said under the finder when the time or the search is wrong (the form owns the error text). */
   onError: (message: string) => void;
+  /** Hide the chosen summary inside the finder when the parent renders `ChosenShowtimesList` elsewhere. */
+  hideChosen?: boolean;
+}
+
+/**
+ * Summary list of picked showtimes with a remove button on each item.
+ */
+export function ChosenShowtimesList({ chosen, onUnpick }: { chosen: ShowtimeChoice[]; onUnpick: (showtimeId: string) => void }) {
+  const t = useTranslations("appointments.new");
+  const locale = useLocale();
+  if (chosen.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-stack">
+      <span className="type-caption text-muted-foreground tabular-nums">
+        {t("pickedSummary", { count: chosen.length, max: MAX_TIME_OPTIONS })}
+      </span>
+      <ul className="flex flex-col gap-stack">
+        {chosen.map((c) => (
+          <li key={c.id} className="flex items-center gap-item rounded-xl border border-primary bg-accent p-inset-sm">
+            <span className="flex min-w-0 flex-1 flex-col gap-tight">
+              <span className="break-words type-item-title tabular-nums">
+                {formatDayLong(c.startAt, locale)} · {formatTime(c.startAt, locale)}
+              </span>
+              <span className="break-words type-secondary text-muted-foreground">
+                {c.branchName} · {c.roomName} · {c.formatName}
+              </span>
+            </span>
+            <Button type="button" variant="ghost" size="icon" className="shrink-0" aria-label={t("removeTime")} onClick={() => onUnpick(c.id)}>
+              <CloseIcon aria-hidden />
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 /**
  * The person types the day and time they want to watch; then the showtimes of that movie on that day, from that time on, are loaded
  * and can be narrowed by cinema, format and part of the day. Picking one hands it to the form. With none to pick, nothing can be added.
  */
-export function ShowtimeFinder({ movieId, slots, chosen, onPick, onUnpick, onError }: Props) {
+export function ShowtimeFinder({ movieId, slots, chosen, onPick, onUnpick, onError, hideChosen }: Props) {
   const t = useTranslations("appointments.new");
   const tf = useTranslations("showtimes.filters");
   const te = useTranslations("states.error");
@@ -172,30 +208,7 @@ export function ShowtimeFinder({ movieId, slots, chosen, onPick, onUnpick, onErr
 
   return (
     <div className="flex flex-col gap-item">
-      {chosen.length > 0 ? (
-        <div className="flex flex-col gap-stack">
-          <span className="type-caption text-muted-foreground tabular-nums">
-            {t("pickedSummary", { count: chosen.length, max: MAX_TIME_OPTIONS })}
-          </span>
-          <ul className="flex flex-col gap-stack">
-            {chosen.map((c) => (
-              <li key={c.id} className="flex items-center gap-item rounded-xl border border-primary bg-accent p-inset-sm">
-                <span className="flex min-w-0 flex-1 flex-col gap-tight">
-                  <span className="break-words type-item-title tabular-nums">
-                    {formatDayLong(c.startAt, locale)} · {formatTime(c.startAt, locale)}
-                  </span>
-                  <span className="break-words type-secondary text-muted-foreground">
-                    {c.branchName} · {c.roomName} · {c.formatName}
-                  </span>
-                </span>
-                <Button type="button" variant="ghost" size="icon" className="shrink-0" aria-label={t("removeTime")} onClick={() => onUnpick(c.id)}>
-                  <CloseIcon aria-hidden />
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+      {!hideChosen ? <ChosenShowtimesList chosen={chosen} onUnpick={onUnpick} /> : null}
 
       <div className="flex items-center justify-between gap-stack">
         <span className="type-secondary text-muted-foreground">{t("pickTimeLabel")}</span>

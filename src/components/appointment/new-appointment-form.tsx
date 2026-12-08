@@ -9,7 +9,7 @@ import { DateTimeField } from "@/components/date-time-field";
 import { toast } from "sonner";
 import { createAppointmentAction } from "@/actions/appointments";
 import { Chip } from "@/components/admin/auditorium-editor/chips";
-import { ShowtimeFinder } from "@/components/appointment/showtime-finder";
+import { ChosenShowtimesList, ShowtimeFinder } from "@/components/appointment/showtime-finder";
 import type { ShowtimeChoice } from "@/components/appointment/showtime-picker";
 import { RequiredMark } from "@/components/required-mark";
 import { Button } from "@/components/ui/button";
@@ -81,6 +81,10 @@ export function NewAppointmentForm({ movies, movieId: initialMovieId, initialSho
     if (chosen.length >= MAX_TIME_OPTIONS) return setErrors((e) => ({ ...e, find: t("errors.tooManyTimes", { max: MAX_TIME_OPTIONS }) }));
     setChosen((list) => [...list, showtime].sort((a, b) => a.startAt.localeCompare(b.startAt)));
     setErrors((e) => ({ ...e, find: "", times: "" }));
+  }
+
+  function unpickShowtime(id: string) {
+    setChosen((list) => list.filter((x) => x.id !== id));
   }
 
 
@@ -166,13 +170,15 @@ export function NewAppointmentForm({ movies, movieId: initialMovieId, initialSho
         {fieldError("movie")}
       </div>
 
+      <ChosenShowtimesList chosen={chosen} onUnpick={unpickShowtime} />
+
       <div className="flex flex-col gap-item">
         <span id="appointment-times" className="type-label text-muted-foreground">
           {t("timesLabel")}
           <RequiredMark />
         </span>
         {movieId ? (
-          <ShowtimeFinder key={movieId} movieId={movieId} slots={slots} chosen={chosen} onPick={pickShowtime} onUnpick={(id) => setChosen((list) => list.filter((x) => x.id !== id))} onError={(message) => setErrors((e) => ({ ...e, find: message }))} />
+          <ShowtimeFinder key={movieId} movieId={movieId} slots={slots} chosen={chosen} onPick={pickShowtime} onUnpick={unpickShowtime} onError={(message) => setErrors((e) => ({ ...e, find: message }))} hideChosen />
         ) : (
           <p className="type-secondary text-muted-foreground">{t("pickMovieFirst")}</p>
         )}
